@@ -297,7 +297,7 @@ def call_grok_with_vision(messages: list, model: str = "grok-4.20-0309-reasoning
     """Grok 4.20 Reasoning 전용 - Vision + Web Search + X Search"""
     tools = [{"type": "web_search"}]
     if use_tools:
-        tools.append({"type": "x_search"})
+        tools.append({"type": "x_search", "enable_video_understanding": True,})
 
     tools.append(MEMORY_TOOL)  # search_long_term_memory 항상 포함
 
