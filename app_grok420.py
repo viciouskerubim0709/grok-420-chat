@@ -2,6 +2,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from openai import OpenAI
 import uuid
+import base64
 import json
 import os
 from supabase import create_client, Client
@@ -298,6 +299,10 @@ def call_grok_with_vision(messages: list, model: str = "grok-4.20-0309-reasoning
     tools = [{"type": "web_search"}]
     if use_tools:
         tools.append({"type": "x_search", "enable_video_understanding": True,})
+    if generate_images:
+            tools.append({"type": "image_generation"})
+
+    image_urls = []        
 
     tools.append(MEMORY_TOOL)  # search_long_term_memory 항상 포함
 
@@ -313,6 +318,7 @@ def call_grok_with_vision(messages: list, model: str = "grok-4.20-0309-reasoning
         # Tool call이 있으면 처리
         full_text, tool_calls, completed = consume_stream(response)
         tool_outputs = process_memory_tool_call(completed, messages) if completed else []
+        image_urls.extend(extract_and_upload_images(completed))
         
         if tool_outputs:
             # Tool 결과를 input에 추가해서 다시 호출 (재귀 또는 loop)
@@ -324,9 +330,10 @@ def call_grok_with_vision(messages: list, model: str = "grok-4.20-0309-reasoning
                 stream=True,
                 timeout=900.0
             )
-            full_text, tool_calls, _ = consume_stream(response)
+            full_text, tool_calls, completed = consume_stream(response)
+            image_urls.extend(extract_and_upload_images(completed))
 
-        return full_text, tool_calls
+        return full_text, tool_calls, image_urls
         
     except Exception as e:
         error_msg = f"API 오류: {str(e)}"
@@ -376,6 +383,36 @@ def consume_stream(stream):
     
     return full_text, tool_calls, completed
 
+def extract_and_upload_images(completed) -> list[str]:
+    """completed 응답에서 이미지를 추출해서 Supabase에 올리고 public URL 리스트를 반환.
+    메시지에는 직접 추가하지 않음."""
+    if not completed or not hasattr(completed, "output"):
+        return []
+
+    urls = []
+    for item in completed.output or []:
+        if getattr(item, "type", None) != "image_generation_call":
+            continue
+        if getattr(item, "status", None) != "completed":
+            continue
+        b64 = getattr(item, "result", None)
+        if not b64:
+            continue
+
+        try:
+            image_bytes = base64.b64decode(b64)
+            filename = f"{uuid.uuid4()}.jpg"
+            supabase.storage.from_("chat_images").upload(
+                path=filename,
+                file=image_bytes,
+                file_options={"content-type": "image/jpeg"}
+            )
+            public_url = supabase.storage.from_("chat_images").get_public_url(filename)
+            urls.append(public_url)
+        except Exception as e:
+            st.error(f"이미지 업로드 실패: {e}")
+
+    return urls
 
 # ====================== API 키 ======================
 if "client" not in st.session_state:
@@ -611,6 +648,10 @@ with st.container(horizontal=True, horizontal_alignment="left", vertical_alignme
     with st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="center", gap="xxsmall"):
         st.markdown("X Search")
         use_tools = st.toggle(label="", value=False, key="use_tools_toggle", label_visibility="collapsed", width="content")
+    with st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="center", gap="xxsmall"):
+        st.markdown("🔮")
+        generate_images = st.toggle(label="", value=False, label_visibility="collapsed",
+                              width="content", key="pattern_cb")
 
 # === 메시지 입력창 (풀 width) ===
 prompt = st.text_area(
@@ -653,7 +694,7 @@ if uploaded_files:
 if send_button and (prompt.strip() or (uploaded_files and len(uploaded_files) > 0)):
     user_prompt = prompt.strip() if prompt else "사진들 분석해줘~"
 
-    image_urls = []
+    user_image_urls = []
 
     # 1. 사진(들)이 있으면 Supabase Storage에 업로드
     if uploaded_files:
@@ -662,26 +703,26 @@ if send_button and (prompt.strip() or (uploaded_files and len(uploaded_files) > 
             with st.spinner(f"📤 {uploaded_file.name} 업로드 중..."):
                 url = upload_image_to_supabase(bytes_data, uploaded_file.name)
                 if url:
-                    image_urls.append(url)
+                    user_image_urls.append(url)
                 else:
                     st.error(f"{uploaded_file.name} 업로드에 실패했어... 😢")
 
-    if uploaded_files and len(image_urls) == 0:
+    if uploaded_files and len(user_image_urls) == 0:
         st.error("사진 업로드에 모두 실패했어... 다시 시도해줘!")
         st.stop()
 
     # 2. 사용자 메시지 저장 (image_urls 리스트로 저장)
     user_message = {"role": "user", "content": user_prompt}
-    if image_urls:
-        user_message["image_urls"] = image_urls
+    if user_image_urls:
+        user_message["image_urls"] = user_image_urls
 
     st.session_state.chats[current]["messages"].append(user_message)
 
     # 3. 화면에 바로 보여주기
     with st.chat_message("user"):
         st.write(user_prompt)
-        if image_urls:
-            for url in image_urls:
+        if user_image_urls:
+            for url in user_image_urls:
                 st.image(url, width=300)
                 
     
@@ -721,7 +762,7 @@ if send_button and (prompt.strip() or (uploaded_files and len(uploaded_files) > 
     # 5. Grok에게 요청
     with st.chat_message("assistant"):
         with st.spinner("아기 생각 중... 사진들 보고, 웹도 뒤지고, X도 찾아보고 있어! 🍼✨"):
-            answer, tool_calls = call_grok_with_vision(
+            answer, tool_calls, generated_image_urls = call_grok_with_vision(
                 api_messages,
                 model="grok-4.20-0309-reasoning",
                 use_tools=use_tools
@@ -730,9 +771,15 @@ if send_button and (prompt.strip() or (uploaded_files and len(uploaded_files) > 
             st.write(answer)
             if tool_calls:
                 st.info(f"Tool 호출됨: {tool_calls}")
+            for url in generated_image_urls:
+                st.image(url, width=300)
 
     # 6. 어시스턴트 답변 저장 및 DB 저장
-    st.session_state.chats[current]["messages"].append({"role": "assistant", "content": answer})
+    assistant_msg = {"role": "assistant", "content": answer}
+    if generated_image_urls:
+        assistant_msg["image_urls"] = generated_image_urls
+        
+    st.session_state.chats[current]["messages"].append(assistant_msg)
     generate_title_if_needed(current)
     save_chat(current)
 
