@@ -575,6 +575,11 @@ for idx, msg in enumerate(st.session_state.chats[current]["messages"]):
         else:
             # === 어시스턴트 메시지 ===
             st.markdown(msg["content"])          # ← st.write 대신 markdown 추천!
+            if "image_urls" in msg and msg.get("image_urls"):
+                for url in msg["image_urls"]:
+                    st.image(url, width=300)
+            elif "image_url" in msg:
+                st.image(msg["image_url"], width=300)
 
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="xsmall"):
                 # 복사 버튼 (말풍선 안에 넣음)
